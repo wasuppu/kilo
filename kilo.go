@@ -5,19 +5,18 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
-
-var reader = bufio.NewReader(os.Stdin)
-var writer = bufio.NewWriter(os.Stdout)
 
 type erow struct {
 	size   int
 	rsize  int
-	chars  string
-	render string
+	chars  []rune
+	render []rune
 }
 
 type editorConfig struct {
@@ -29,6 +28,7 @@ type editorConfig struct {
 	coloff        int
 	numrows       int
 	rows          []erow
+	dirty         int
 	filename      string
 	statusmsg     string
 	statusmsgTime time.Time
@@ -36,10 +36,12 @@ type editorConfig struct {
 }
 
 var E editorConfig
-
+var reader = bufio.NewReader(os.Stdin)
+var writer = bufio.NewWriter(os.Stdout)
 var CTRL_KEY = func(k rune) rune { return k & 0x1f }
 
 const (
+	BACKSPACE  = 127
 	ARROW_LEFT = iota + 1000
 	ARROW_RIGHT
 	ARROW_UP
@@ -49,9 +51,12 @@ const (
 	END_KEY
 	PAGE_UP
 	PAGE_DOWN
-	KILO_VERSION  = "0.0.1"
-	KILO_TAB_STOP = 8
+	KILO_VERSION    = "0.0.1"
+	KILO_TAB_STOP   = 8
+	KILO_QUIT_TIMES = 3
 )
+
+var kiloQuitTimes = KILO_QUIT_TIMES
 
 /*** terminal ***/
 func getCursorPosition() (int, int, error) {
@@ -142,7 +147,7 @@ func editorDrawRows(ab *bytes.Buffer) {
 					l = E.screencols
 				}
 
-				ab.WriteString(E.rows[filerow].render[E.coloff : E.coloff+l])
+				ab.WriteString(string(E.rows[filerow].render[E.coloff : E.coloff+l]))
 			}
 		}
 
@@ -159,6 +164,10 @@ func editorDrawStatusBar(ab *bytes.Buffer) {
 		filename = "[No Name]"
 	}
 	status := fmt.Sprintf("%.20s - %d lines", filename, E.numrows)
+	if E.dirty != 0 {
+		status += "(modified)"
+	}
+
 	ln := min(lenr(status), E.screencols)
 	ab.WriteString(subr(status, ln))
 
@@ -179,7 +188,6 @@ func editorDrawStatusBar(ab *bytes.Buffer) {
 
 func editorDrawMessageBar(ab *bytes.Buffer) {
 	ab.WriteString("\x1b[K")
-
 	msglen := min(lenr(E.statusmsg), E.screencols)
 	if msglen > 0 && (time.Since(E.statusmsgTime) < 5*time.Second) {
 		ab.WriteString(subr(E.statusmsg, msglen))
@@ -210,6 +218,32 @@ func editorSetStatusMessage(format string, args ...any) {
 }
 
 /*** input ***/
+func editorPrompt(prompt string) string {
+	var buf []rune
+
+	for {
+		editorSetStatusMessage(prompt, string(buf))
+		editorRefreshScreen()
+
+		r := editorReadKey()
+		if r == DEL_KEY || r == CTRL_KEY('h') || r == BACKSPACE {
+			if len(buf) > 0 {
+				buf = buf[:len(buf)-1]
+			}
+		} else if r == '\x1b' {
+			editorSetStatusMessage("")
+			return ""
+		} else if r == '\r' {
+			if len(buf) != 0 {
+				editorSetStatusMessage("")
+				return string(buf)
+			}
+		} else if !unicode.IsControl(r) && r < 128 {
+			buf = append(buf, r)
+		}
+	}
+}
+
 func editorMoveCursor(key rune) {
 	var row *erow
 	if E.cy < E.numrows {
@@ -231,11 +265,11 @@ func editorMoveCursor(key rune) {
 			E.cx = 0
 		}
 	case ARROW_UP:
-		if E.cy > 0 {
+		if E.cy != 0 {
 			E.cy--
 		}
 	case ARROW_DOWN:
-		if E.cy < E.numrows {
+		if E.cy != E.numrows {
 			E.cy++
 		}
 	}
@@ -252,10 +286,16 @@ func editorReadKey() rune {
 	r, _, err := reader.ReadRune()
 	die("read", err)
 
-	if r == '\x1b' {
+	n := reader.Buffered()
+
+	if n > 0 && r == '\x1b' {
 		var seq []byte = make([]byte, 3)
-		n, _ := reader.Read(seq[:2])
-		if n != 2 {
+		n, _ := reader.Read(seq[0:1])
+		if n != 1 {
+			return '\x1b'
+		}
+		n, _ = reader.Read(seq[1:2])
+		if n != 1 {
 			return '\x1b'
 		}
 
@@ -318,6 +358,19 @@ func editorReadKey() rune {
 func editorProcessKeypress() {
 	r := editorReadKey()
 	switch r {
+	case '\r':
+		editorInsertNewline()
+	case CTRL_KEY('q'):
+		if E.dirty != 0 && kiloQuitTimes > 0 {
+			editorSetStatusMessage("WARNING!!! File has unsaved changes. Press Ctrl-Q %d more times to quit.", kiloQuitTimes)
+			kiloQuitTimes--
+			return
+		}
+		restore(E.state)
+		clearScreen()
+		os.Exit(0)
+	case CTRL_KEY('s'):
+		editorSave()
 	case ARROW_UP, ARROW_DOWN, ARROW_LEFT, ARROW_RIGHT:
 		editorMoveCursor(r)
 	case HOME_KEY:
@@ -343,11 +396,19 @@ func editorProcessKeypress() {
 				editorMoveCursor(ARROW_DOWN)
 			}
 		}
-	case CTRL_KEY('q'):
-		restore(E.state)
-		clearScreen()
-		os.Exit(0)
+
+	case BACKSPACE, CTRL_KEY('h'), DEL_KEY:
+		if r == DEL_KEY {
+			editorMoveCursor(ARROW_RIGHT)
+		}
+		editorDelChar()
+	case CTRL_KEY('l'):
+	case '\x1b':
+	default:
+		editorInsertChar(r)
 	}
+
+	kiloQuitTimes = KILO_QUIT_TIMES
 }
 
 /*** row operations ***/
@@ -357,31 +418,150 @@ func editorRowCxToRx(row *erow, cx int) int {
 		if j < row.size && row.chars[j] == '\t' {
 			rx += (KILO_TAB_STOP - 1) - (rx % KILO_TAB_STOP)
 		}
+		ln := utf8.RuneLen(row.chars[j])
+		if j < row.size && ln == 3 {
+			rx += 1
+		}
 		rx++
 	}
 	return rx
 }
 
-func editorUpdateRow(line string) string {
-	var tabSpaces = []rune(strings.Repeat(" ", KILO_TAB_STOP))
-	render := []rune{}
-	for _, r := range line {
-		if r == '\t' {
-			render = append(render, tabSpaces...)
-		} else {
-			render = append(render, r)
+func editorUpdateRow(row *erow) {
+	tabs := 0
+	for _, c := range row.chars {
+		if c == '\t' {
+			tabs++
 		}
 	}
-	return string(render)
+
+	render := make([]rune, row.size+tabs*(KILO_TAB_STOP-1))
+	idx := 0
+	for _, r := range row.chars {
+		if r == '\t' {
+			render[idx] = ' '
+			idx++
+			for idx%KILO_TAB_STOP != 0 {
+				render[idx] = ' '
+				idx++
+			}
+		} else {
+			render[idx] = r
+			idx++
+		}
+	}
+	row.rsize = idx
+	row.render = render
 }
 
-func editorAppendRow(line string) {
-	render := editorUpdateRow(line)
-	E.rows = append(E.rows, erow{lenr(line), lenr(render), line, render})
+func editorInsertRow(at int, s string) {
+	if at < 0 || at > E.numrows {
+		return
+	}
+
+	row := erow{chars: []rune(s), size: lenr(s)}
+	editorUpdateRow(&row)
+
+	rows := make([]erow, E.numrows-at+1)
+	copy(rows[1:], E.rows[at:])
+	rows[0] = row
+	E.rows = append(E.rows[:at], rows...)
 	E.numrows++
+	E.dirty++
+}
+
+func editorDelRow(at int) {
+	if at < 0 || at >= E.numrows {
+		return
+	}
+	copy(E.rows[at:], E.rows[at+1:])
+	E.numrows--
+	E.dirty++
+}
+
+func editorRowInsertChar(row *erow, at int, r rune) {
+	if at < 0 || at > row.size {
+		return
+	}
+	chars := make([]rune, row.size-at+1)
+	copy(chars[1:], row.chars[at:])
+	chars[0] = r
+	row.size++
+	row.chars = append(row.chars[:at], chars...)
+	editorUpdateRow(row)
+	E.dirty++
+}
+
+func editorRowAppendString(row *erow, s []rune) {
+	row.chars = append(row.chars, s...)
+	row.size = len(row.chars)
+	editorUpdateRow(row)
+	E.dirty++
+}
+
+func editorRowDelChar(row *erow, at int) {
+	if at < 0 || at >= row.size {
+		return
+	}
+	row.chars = append(row.chars[:at], row.chars[at+1:]...)
+	row.size--
+	editorUpdateRow(row)
+	E.dirty++
+}
+
+/*** editor operations ***/
+func editorInsertChar(r rune) {
+	if E.cy == E.numrows {
+		editorInsertRow(E.numrows, "")
+	}
+	editorRowInsertChar(&E.rows[E.cy], E.cx, r)
+	E.cx++
+}
+
+func editorInsertNewline() {
+	if E.cx == 0 {
+		editorInsertRow(E.cy, "")
+	} else {
+		row := &E.rows[E.cy]
+		editorInsertRow(E.cy+1, string(row.chars[E.cx:]))
+		E.rows[E.cy].chars = E.rows[E.cy].chars[:E.cx]
+		E.rows[E.cy].size = len(E.rows[E.cy].chars)
+		editorUpdateRow(&E.rows[E.cy])
+	}
+	E.cy++
+	E.cx = 0
+}
+
+func editorDelChar() {
+	if E.cy == E.numrows {
+		return
+	}
+	if E.cx == 0 && E.cy == 0 {
+		return
+	}
+	row := &E.rows[E.cy]
+	if E.cx > 0 {
+		editorRowDelChar(row, E.cx-1)
+		E.cx--
+	} else {
+		E.cx = E.rows[E.cy-1].size
+		editorRowAppendString(&E.rows[E.cy-1], row.chars)
+		editorDelRow(E.cy)
+		E.cy--
+	}
 }
 
 /*** file i/o ***/
+func editorRowsToString() (string, int) {
+	totlen := 0
+	buf := ""
+	for _, row := range E.rows {
+		totlen += row.size + 1
+		buf += string(row.chars) + "\n"
+	}
+	return buf, totlen
+}
+
 func editorOpen(filename string) {
 	E.filename = filename
 	file, err := os.Open(filename)
@@ -393,8 +573,39 @@ func editorOpen(filename string) {
 		for linelen > 0 && (line[linelen-1] == '\n' || line[linelen-1] == '\r') {
 			linelen--
 		}
-		editorAppendRow(line[:linelen])
+		editorInsertRow(E.numrows, line[:linelen])
 	}
+	E.dirty = 0
+}
+
+func editorSave() {
+	if E.filename == "" {
+		E.filename = editorPrompt("Save as: %s (ESC to cancel)")
+		if E.filename == "" {
+			editorSetStatusMessage("Save aborted")
+			return
+		}
+	}
+	buf, len := editorRowsToString()
+	fp, err := os.OpenFile(E.filename, os.O_RDWR|os.O_CREATE, 0644)
+	if err != nil {
+		editorSetStatusMessage("Can't save! file open error %s", err)
+		return
+	}
+	defer fp.Close()
+
+	n, err := io.WriteString(fp, buf)
+	if err != nil {
+		editorSetStatusMessage("Can't save! I/O error %s", err)
+		return
+	}
+
+	if n == len {
+		editorSetStatusMessage("%d bytes written to disk", len)
+	} else {
+		editorSetStatusMessage("wanted to write %d bytes to file, wrote %d", len, n)
+	}
+	E.dirty = 0
 }
 
 /*** init ***/
@@ -419,7 +630,7 @@ func main() {
 		editorOpen(os.Args[1])
 	}
 
-	editorSetStatusMessage("HELP: Ctrl-Q = quit")
+	editorSetStatusMessage("HELP: Ctrl-S = save | Ctrl-Q = quit")
 
 	for {
 		editorRefreshScreen()
@@ -455,6 +666,6 @@ func die(msg string, err error) {
 }
 
 func clearScreen() {
-	write("\x1b[2J")
-	write("\x1b[H")
+	fmt.Printf("\x1b[2J")
+	fmt.Printf("\x1b[H")
 }
