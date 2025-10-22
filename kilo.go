@@ -13,34 +13,6 @@ import (
 	"unicode/utf8"
 )
 
-type erow struct {
-	size   int
-	rsize  int
-	chars  []rune
-	render []rune
-}
-
-type editorConfig struct {
-	cx, cy        int
-	rx            int
-	screenrows    int
-	screencols    int
-	rowoff        int
-	coloff        int
-	numrows       int
-	rows          []erow
-	dirty         int
-	filename      string
-	statusmsg     string
-	statusmsgTime time.Time
-	state         *State
-}
-
-var E editorConfig
-var reader = bufio.NewReader(os.Stdin)
-var writer = bufio.NewWriter(os.Stdout)
-var CTRL_KEY = func(k rune) rune { return k & 0x1f }
-
 const (
 	BACKSPACE  = 127
 	ARROW_LEFT = iota + 1000
@@ -57,11 +29,87 @@ const (
 	KILO_QUIT_TIMES = 3
 )
 
+const (
+	HL_HIGHLIGHT_NUMBERS = (1 << 0)
+	HL_HIGHLIGHT_STRINGS = (1 << 1)
+)
+
+const (
+	HL_NORMAL = iota
+	HL_NUMBER
+	HL_STRING
+	HL_COMMENT
+	HL_MLCOMMENT
+	HL_KEYWORD1
+	HL_KEYWORD2
+	HL_MATCH
+)
+
+type editorSyntax struct {
+	filetype               string
+	filematch              []string
+	keywords               []string
+	singlelineCommentStart string
+	multilineCommentStart  string
+	multilineCommentEnd    string
+	flags                  int
+}
+
+type erow struct {
+	idx           int
+	size          int
+	rsize         int
+	chars         []rune
+	render        []rune
+	hl            []uint
+	hlOpenComment bool
+}
+
+type editorConfig struct {
+	cx, cy        int
+	rx            int
+	screenrows    int
+	screencols    int
+	rowoff        int
+	coloff        int
+	numrows       int
+	rows          []erow
+	dirty         int
+	filename      string
+	statusmsg     string
+	statusmsgTime time.Time
+	syntax        *editorSyntax
+	state         *State
+}
+
 var (
 	kiloQuitTimes = KILO_QUIT_TIMES
 	lastMatch     = -1
 	direction     = 1
+	savedHl       = []uint{}
+	savedHlLine   = -1
 )
+
+var E editorConfig
+var reader = bufio.NewReader(os.Stdin)
+var writer = bufio.NewWriter(os.Stdout)
+var CTRL_KEY = func(k rune) rune { return k & 0x1f }
+
+var C_HL_extensions = []string{".c", ".h", ".cpp"}
+var C_HL_keywords = []string{
+	"switch", "if", "while", "for", "break", "continue", "return", "else",
+	"struct", "union", "typedef", "static", "enum", "class", "case",
+	"int|", "long|", "double|", "float|", "char|", "unsigned|", "signed|",
+	"void|",
+}
+
+var HLDB = []editorSyntax{{
+	"c",
+	C_HL_extensions,
+	C_HL_keywords,
+	"//", "/*", "*/",
+	HL_HIGHLIGHT_NUMBERS | HL_HIGHLIGHT_STRINGS,
+}}
 
 /*** terminal ***/
 func getCursorPosition() (int, int, error) {
@@ -96,6 +144,184 @@ func editorGetWindowSize() (int, int, error) {
 	}
 
 	return getCursorPosition()
+}
+
+/*** syntax highlighting ***/
+func editorUpdateSyntax(row *erow) {
+	row.hl = make([]uint, row.rsize)
+	for i := 0; i < row.rsize; i++ {
+		row.hl[i] = HL_NORMAL
+	}
+	if E.syntax == nil {
+		return
+	}
+
+	keywords := E.syntax.keywords
+	scs := E.syntax.singlelineCommentStart
+	mcs := E.syntax.multilineCommentStart
+	mce := E.syntax.multilineCommentEnd
+
+	var prevHl uint
+	prevSep := true
+	var inString rune = 0
+	inComment := row.idx > 0 && E.rows[row.idx-1].hlOpenComment
+
+	i := 0
+	for i < row.rsize {
+		r := row.render[i]
+
+		if i > 0 {
+			prevHl = row.hl[i-1]
+		} else {
+			prevHl = HL_NORMAL
+		}
+
+		if len(scs) > 0 && inString == 0 && !inComment {
+			if strings.HasPrefix(string(row.render[i:]), scs) {
+				for j := i; j < row.rsize; j++ {
+					row.hl[j] = HL_COMMENT
+				}
+				break
+			}
+		}
+
+		if len(mcs) > 0 && len(mce) > 0 && inString == 0 {
+			if inComment {
+				row.hl[i] = HL_MLCOMMENT
+				if strings.HasPrefix(string(row.render[i:]), mce) {
+					for n := i; n < i+len(mce); n++ {
+						row.hl[n] = HL_MLCOMMENT
+					}
+					i += len(mce)
+					inComment = false
+					prevSep = true
+					continue
+				} else {
+					i++
+					continue
+				}
+			} else if strings.HasPrefix(string(row.render[i:]), mcs) {
+				for n := i; n < i+len(mcs); n++ {
+					row.hl[n] = HL_MLCOMMENT
+				}
+				i += len(mcs)
+				inComment = true
+				continue
+			}
+		}
+
+		if E.syntax.flags&HL_HIGHLIGHT_STRINGS != 0 {
+			if inString != 0 {
+				row.hl[i] = HL_STRING
+				if r == '\\' && i+1 < row.rsize {
+					row.hl[i+1] = HL_STRING
+					i += 2
+					continue
+				}
+
+				if r == inString {
+					inString = 0
+				}
+				i++
+				prevSep = false
+				continue
+			} else {
+				if r == '"' || r == '\'' {
+					inString = r
+					row.hl[i] = HL_STRING
+					i++
+					continue
+				}
+			}
+		}
+
+		if E.syntax.flags&HL_HIGHLIGHT_NUMBERS != 0 {
+			if unicode.IsDigit(r) && (prevSep || prevHl == HL_NUMBER) || (r == '.' && prevHl == HL_NUMBER) {
+				row.hl[i] = HL_NUMBER
+				i++
+				prevSep = false
+				continue
+			}
+		}
+
+		if prevSep {
+			var j int
+			for _, keyword := range keywords {
+				klen := len(keyword)
+				kw2 := keyword[klen-1] == '|'
+				if kw2 {
+					klen--
+					keyword = keyword[:klen]
+				}
+				if strings.HasPrefix(string(row.render[i:]), keyword) && isSeparator(row.render[i+klen]) {
+					for n := i; n < i+klen; n++ {
+						if kw2 {
+							row.hl[n] = HL_KEYWORD2
+						} else {
+							row.hl[n] = HL_KEYWORD1
+						}
+					}
+					i += klen
+					break
+				}
+				j++
+			}
+
+			if j != len(keywords)-1 {
+				prevSep = false
+				continue
+			}
+		}
+
+		prevSep = isSeparator(r)
+		i++
+	}
+
+	changed := row.hlOpenComment != inComment
+	row.hlOpenComment = inComment
+	if changed && row.idx+1 < E.numrows {
+		editorUpdateSyntax(&E.rows[row.idx+1])
+	}
+
+}
+
+func editorSyntaxToColor(hl uint) int {
+	switch hl {
+	case HL_NUMBER:
+		return 31
+	case HL_STRING:
+		return 35
+	case HL_COMMENT, HL_MLCOMMENT:
+		return 36
+	case HL_KEYWORD1:
+		return 33
+	case HL_KEYWORD2:
+		return 32
+	case HL_MATCH:
+		return 34
+	default:
+		return 37
+	}
+}
+
+func editorSelectSyntaxHighlight() {
+	if E.filename == "" {
+		return
+	}
+
+	for _, s := range HLDB {
+		for _, suffix := range s.filematch {
+			if strings.HasSuffix(E.filename, suffix) {
+				E.syntax = &s
+
+				for filerow := 0; filerow < E.numrows; filerow++ {
+					editorUpdateRow(&E.rows[filerow])
+				}
+
+				return
+			}
+		}
+	}
 }
 
 /*** output ***/
@@ -143,17 +369,53 @@ func editorDrawRows(ab *bytes.Buffer) {
 				ab.WriteString("~")
 			}
 		} else {
-			l := E.rows[filerow].rsize - E.coloff
+			ln := E.rows[filerow].rsize - E.coloff
 
-			if l < 0 {
-				l = 0
-			} else {
-				if l > E.screencols {
-					l = E.screencols
-				}
-
-				ab.WriteString(string(E.rows[filerow].render[E.coloff : E.coloff+l]))
+			if ln < 0 {
+				ln = 0
 			}
+			if ln > E.screencols {
+				ln = E.screencols
+			}
+
+			rs := E.rows[filerow].render[E.coloff:]
+			hl := E.rows[filerow].hl[E.coloff:]
+
+			currentColor := -1
+			for j := 0; j < ln; j++ {
+				if unicode.IsControl(rs[j]) {
+					var sym rune
+					if rs[j] <= 26 {
+						sym = '@'
+					} else {
+						sym = '?'
+					}
+					ab.WriteString("\x1b[7m")
+					ab.WriteRune(sym)
+					ab.WriteString("\x1b[m")
+					if currentColor != -1 {
+						fmt.Fprintf(ab, "\x1b[%dm", currentColor)
+					}
+				} else if hl[j] == HL_NORMAL {
+					if currentColor != -1 {
+						ab.WriteString("\x1b[39m")
+						currentColor = -1
+					}
+					ab.WriteRune(rs[j])
+				} else {
+					color := editorSyntaxToColor(hl[j])
+					if color != currentColor {
+						currentColor = color
+						buf := fmt.Sprintf("\x1b[%dm", color)
+						ab.WriteString(buf)
+						ab.WriteRune(rs[j])
+					} else {
+						ab.WriteRune(rs[j])
+					}
+				}
+			}
+
+			ab.WriteString("\x1b[39m")
 		}
 
 		ab.WriteString("\x1b[K")
@@ -175,7 +437,12 @@ func editorDrawStatusBar(ab *bytes.Buffer) {
 	ln := min(lenr(status), E.screencols)
 	ab.WriteString(subr(status, ln))
 
-	rstatus := fmt.Sprintf("%d/%d lines", E.cy+1, E.numrows)
+	filetype := "no ft"
+	if E.syntax != nil {
+		filetype = E.syntax.filetype
+	}
+	rstatus := fmt.Sprintf("%s | %d/%d lines", filetype, E.cy+1, E.numrows)
+
 	rln := len(rstatus)
 	for ln < E.screencols {
 		if E.screencols-ln == rln {
@@ -486,8 +753,9 @@ func editorUpdateRow(row *erow) {
 			idx++
 		}
 	}
-	row.rsize = idx
 	row.render = render
+	row.rsize = idx
+	editorUpdateSyntax(row)
 }
 
 func editorInsertRow(at int, s string) {
@@ -495,13 +763,18 @@ func editorInsertRow(at int, s string) {
 		return
 	}
 
-	row := erow{chars: []rune(s), size: lenr(s)}
+	row := erow{idx: at, chars: []rune(s), size: lenr(s)}
 	editorUpdateRow(&row)
 
 	rows := make([]erow, E.numrows-at+1)
 	copy(rows[1:], E.rows[at:])
 	rows[0] = row
 	E.rows = append(E.rows[:at], rows...)
+
+	for j := at + 1; j <= E.numrows; j++ {
+		E.rows[j].idx++
+	}
+
 	E.numrows++
 	E.dirty++
 }
@@ -511,6 +784,9 @@ func editorDelRow(at int) {
 		return
 	}
 	copy(E.rows[at:], E.rows[at+1:])
+	for j := at; j <= E.numrows-1; j++ {
+		E.rows[j].idx--
+	}
 	E.numrows--
 	E.dirty++
 }
@@ -600,8 +876,12 @@ func editorRowsToString() (string, int) {
 
 func editorOpen(filename string) {
 	E.filename = filename
+	editorSelectSyntaxHighlight()
+
 	file, err := os.Open(filename)
 	die("open file", err)
+	defer file.Close()
+
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -621,6 +901,7 @@ func editorSave() {
 			editorSetStatusMessage("Save aborted")
 			return
 		}
+		editorSelectSyntaxHighlight()
 	}
 	buf, len := editorRowsToString()
 	fp, err := os.OpenFile(E.filename, os.O_RDWR|os.O_CREATE, 0644)
@@ -646,6 +927,11 @@ func editorSave() {
 
 /*** find ***/
 func editorFindCallback(query string, key rune) {
+	if len(savedHl) > 0 {
+		copy(E.rows[savedHlLine].hl, savedHl)
+		savedHl = []uint{}
+	}
+
 	switch key {
 	case '\r', '\x1b':
 		lastMatch = -1
@@ -665,7 +951,6 @@ func editorFindCallback(query string, key rune) {
 	}
 
 	current := lastMatch
-
 	for i := 0; i < E.numrows; i++ {
 		current += direction
 		switch current {
@@ -682,6 +967,14 @@ func editorFindCallback(query string, key rune) {
 			E.cy = current
 			E.cx = editorRowRxToCx(row, match)
 			E.rowoff = E.numrows
+
+			savedHlLine = current
+			savedHl = make([]uint, row.rsize)
+			copy(savedHl, row.hl)
+
+			for i := match; i < match+len(query); i++ {
+				row.hl[i] = HL_MATCH
+			}
 			break
 		}
 	}
@@ -736,6 +1029,11 @@ func main() {
 }
 
 /*** utils ***/
+func isSeparator(r rune) bool {
+	sep := ",.()+-/*=~%<>[];"
+	return unicode.IsSpace(r) || strings.ContainsRune(sep, r)
+}
+
 func write(format string, args ...any) int {
 	n, err := fmt.Fprintf(writer, format, args...)
 	die("write to stdout", err)
