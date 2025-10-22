@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -56,7 +57,11 @@ const (
 	KILO_QUIT_TIMES = 3
 )
 
-var kiloQuitTimes = KILO_QUIT_TIMES
+var (
+	kiloQuitTimes = KILO_QUIT_TIMES
+	lastMatch     = -1
+	direction     = 1
+)
 
 /*** terminal ***/
 func getCursorPosition() (int, int, error) {
@@ -167,7 +172,6 @@ func editorDrawStatusBar(ab *bytes.Buffer) {
 	if E.dirty != 0 {
 		status += "(modified)"
 	}
-
 	ln := min(lenr(status), E.screencols)
 	ab.WriteString(subr(status, ln))
 
@@ -218,7 +222,7 @@ func editorSetStatusMessage(format string, args ...any) {
 }
 
 /*** input ***/
-func editorPrompt(prompt string) string {
+func editorPrompt(prompt string, callback func(string, rune)) string {
 	var buf []rune
 
 	for {
@@ -232,14 +236,24 @@ func editorPrompt(prompt string) string {
 			}
 		} else if r == '\x1b' {
 			editorSetStatusMessage("")
+			if callback != nil {
+				callback(string(buf), r)
+			}
 			return ""
 		} else if r == '\r' {
 			if len(buf) != 0 {
 				editorSetStatusMessage("")
+				if callback != nil {
+					callback(string(buf), r)
+				}
 				return string(buf)
 			}
 		} else if !unicode.IsControl(r) && r < 128 {
 			buf = append(buf, r)
+		}
+
+		if callback != nil {
+			callback(string(buf), r)
 		}
 	}
 }
@@ -287,7 +301,6 @@ func editorReadKey() rune {
 	die("read", err)
 
 	n := reader.Buffered()
-
 	if n > 0 && r == '\x1b' {
 		var seq []byte = make([]byte, 3)
 		n, _ := reader.Read(seq[0:1])
@@ -358,19 +371,6 @@ func editorReadKey() rune {
 func editorProcessKeypress() {
 	r := editorReadKey()
 	switch r {
-	case '\r':
-		editorInsertNewline()
-	case CTRL_KEY('q'):
-		if E.dirty != 0 && kiloQuitTimes > 0 {
-			editorSetStatusMessage("WARNING!!! File has unsaved changes. Press Ctrl-Q %d more times to quit.", kiloQuitTimes)
-			kiloQuitTimes--
-			return
-		}
-		restore(E.state)
-		clearScreen()
-		os.Exit(0)
-	case CTRL_KEY('s'):
-		editorSave()
 	case ARROW_UP, ARROW_DOWN, ARROW_LEFT, ARROW_RIGHT:
 		editorMoveCursor(r)
 	case HOME_KEY:
@@ -396,14 +396,28 @@ func editorProcessKeypress() {
 				editorMoveCursor(ARROW_DOWN)
 			}
 		}
-
+	case '\x1b':
+	case '\r':
+		editorInsertNewline()
+	case CTRL_KEY('q'):
+		if E.dirty != 0 && kiloQuitTimes > 0 {
+			editorSetStatusMessage("WARNING!!! File has unsaved changes. Press Ctrl-Q %d more times to quit.", kiloQuitTimes)
+			kiloQuitTimes--
+			return
+		}
+		restore(E.state)
+		clearScreen()
+		os.Exit(0)
+	case CTRL_KEY('s'):
+		editorSave()
 	case BACKSPACE, CTRL_KEY('h'), DEL_KEY:
 		if r == DEL_KEY {
 			editorMoveCursor(ARROW_RIGHT)
 		}
 		editorDelChar()
 	case CTRL_KEY('l'):
-	case '\x1b':
+	case CTRL_KEY('f'):
+		editorFind()
 	default:
 		editorInsertChar(r)
 	}
@@ -425,6 +439,28 @@ func editorRowCxToRx(row *erow, cx int) int {
 		rx++
 	}
 	return rx
+}
+
+func editorRowRxToCx(row *erow, rx int) int {
+	curRx := 0
+	var cx int
+
+	for cx = 0; cx < row.size; cx++ {
+		if row.chars[cx] == '\t' {
+			curRx += (KILO_TAB_STOP - 1) - (curRx % KILO_TAB_STOP)
+		}
+
+		ln := utf8.RuneLen(row.chars[cx])
+		if ln == 3 {
+			curRx += 1
+		}
+
+		curRx++
+		if curRx > rx {
+			break
+		}
+	}
+	return cx
 }
 
 func editorUpdateRow(row *erow) {
@@ -580,7 +616,7 @@ func editorOpen(filename string) {
 
 func editorSave() {
 	if E.filename == "" {
-		E.filename = editorPrompt("Save as: %s (ESC to cancel)")
+		E.filename = editorPrompt("Save as: %s (ESC to cancel)", nil)
 		if E.filename == "" {
 			editorSetStatusMessage("Save aborted")
 			return
@@ -608,6 +644,67 @@ func editorSave() {
 	E.dirty = 0
 }
 
+/*** find ***/
+func editorFindCallback(query string, key rune) {
+	switch key {
+	case '\r', '\x1b':
+		lastMatch = -1
+		direction = 1
+		return
+	case ARROW_RIGHT, ARROW_DOWN:
+		direction = 1
+	case ARROW_LEFT, ARROW_UP:
+		direction = -1
+	default:
+		lastMatch = -1
+		direction = 1
+	}
+
+	if lastMatch == -1 {
+		direction = 1
+	}
+
+	current := lastMatch
+
+	for i := 0; i < E.numrows; i++ {
+		current += direction
+		switch current {
+		case -1:
+			current = E.numrows - 1
+		case E.numrows:
+			current = 0
+		}
+
+		row := &E.rows[current]
+		match := strings.Index(string(row.render), query)
+		if match != -1 {
+			lastMatch = current
+			E.cy = current
+			E.cx = editorRowRxToCx(row, match)
+			E.rowoff = E.numrows
+			break
+		}
+	}
+
+}
+
+func editorFind() {
+	savedCx := E.cx
+	savedCy := E.cy
+	savedCloff := E.coloff
+	savedRowoff := E.rowoff
+
+	query := editorPrompt("Search: %s (Use ESC/Arrows/Enter)", editorFindCallback)
+	if query != "" {
+		return
+	} else {
+		E.cx = savedCx
+		E.cy = savedCy
+		E.coloff = savedCloff
+		E.rowoff = savedRowoff
+	}
+}
+
 /*** init ***/
 func initEditor() {
 	var err error
@@ -630,7 +727,7 @@ func main() {
 		editorOpen(os.Args[1])
 	}
 
-	editorSetStatusMessage("HELP: Ctrl-S = save | Ctrl-Q = quit")
+	editorSetStatusMessage("HELP: Ctrl-S = save | Ctrl-Q = quit | Ctrl-F = find")
 
 	for {
 		editorRefreshScreen()
