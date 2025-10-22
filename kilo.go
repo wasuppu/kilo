@@ -6,21 +6,33 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
+	"time"
 )
 
 var reader = bufio.NewReader(os.Stdin)
 var writer = bufio.NewWriter(os.Stdout)
 
 type erow struct {
-	chars string
+	size   int
+	rsize  int
+	chars  string
+	render string
 }
 
 type editorConfig struct {
-	cx, cy     int
-	screenrows int
-	screencols int
-	numrows    int
-	row        erow
+	cx, cy        int
+	rx            int
+	screenrows    int
+	screencols    int
+	rowoff        int
+	coloff        int
+	numrows       int
+	rows          []erow
+	filename      string
+	statusmsg     string
+	statusmsgTime time.Time
+	state         *State
 }
 
 var E editorConfig
@@ -37,7 +49,8 @@ const (
 	END_KEY
 	PAGE_UP
 	PAGE_DOWN
-	KILO_VERSION = "0.0.1"
+	KILO_VERSION  = "0.0.1"
+	KILO_TAB_STOP = 8
 )
 
 /*** terminal ***/
@@ -76,10 +89,33 @@ func editorGetWindowSize() (int, int, error) {
 }
 
 /*** output ***/
+func editorScroll() {
+	E.rx = E.cx
+	if E.cy < E.numrows {
+		E.rx = editorRowCxToRx(&E.rows[E.cy], E.cx)
+	}
+
+	if E.cy < E.rowoff {
+		E.rowoff = E.cy
+	}
+	if E.cy >= E.rowoff+E.screenrows {
+		E.rowoff = E.cy - E.screenrows + 1
+	}
+	if E.rx < E.coloff {
+		E.coloff = E.rx
+	}
+	if E.rx >= E.coloff+E.screencols {
+		E.coloff = E.rx - E.screencols + 1
+	}
+}
+
 func editorDrawRows(ab *bytes.Buffer) {
 	for y := 0; y < E.screenrows; y++ {
-		if y >= E.numrows {
-			if y == E.screenrows/3 {
+		filerow := y + E.rowoff
+		// draw ~ after the text buffer
+		if filerow >= E.numrows {
+			// welcome message
+			if E.numrows == 0 && y == E.screenrows/3 {
 				welcome := fmt.Sprintf("Kilo editor -- version %s", KILO_VERSION)
 				welcomelen := min(len(welcome), E.screencols)
 				padding := (E.screencols - welcomelen) / 2
@@ -97,50 +133,118 @@ func editorDrawRows(ab *bytes.Buffer) {
 				ab.WriteString("~")
 			}
 		} else {
-			l := min(len(E.row.chars), E.screencols)
-			ab.WriteString(E.row.chars[:l])
+			l := E.rows[filerow].rsize - E.coloff
+
+			if l < 0 {
+				l = 0
+			} else {
+				if l > E.screencols {
+					l = E.screencols
+				}
+
+				ab.WriteString(E.rows[filerow].render[E.coloff : E.coloff+l])
+			}
 		}
 
 		ab.WriteString("\x1b[K")
-		if y < E.screenrows-1 {
-			ab.WriteString("\r\n")
+		ab.WriteString("\r\n")
+	}
+}
+
+func editorDrawStatusBar(ab *bytes.Buffer) {
+	ab.WriteString("\x1b[7m")
+
+	filename := E.filename
+	if filename == "" {
+		filename = "[No Name]"
+	}
+	status := fmt.Sprintf("%.20s - %d lines", filename, E.numrows)
+	ln := min(lenr(status), E.screencols)
+	ab.WriteString(subr(status, ln))
+
+	rstatus := fmt.Sprintf("%d/%d lines", E.cy+1, E.numrows)
+	rln := len(rstatus)
+	for ln < E.screencols {
+		if E.screencols-ln == rln {
+			ab.WriteString(rstatus)
+			break
+		} else {
+			ab.WriteString(" ")
+			ln++
 		}
+	}
+	ab.WriteString("\x1b[m")
+	ab.WriteString("\r\n")
+}
+
+func editorDrawMessageBar(ab *bytes.Buffer) {
+	ab.WriteString("\x1b[K")
+
+	msglen := min(lenr(E.statusmsg), E.screencols)
+	if msglen > 0 && (time.Since(E.statusmsgTime) < 5*time.Second) {
+		ab.WriteString(subr(E.statusmsg, msglen))
 	}
 }
 
 func editorRefreshScreen() {
+	editorScroll()
+
 	ab := bytes.NewBuffer([]byte{})
 	ab.WriteString("\x1b[?25l")
 	ab.WriteString("\x1b[H")
 
 	editorDrawRows(ab)
+	editorDrawStatusBar(ab)
+	editorDrawMessageBar(ab)
 
-	fmt.Fprintf(ab, "\x1b[%d;%dH", E.cy+1, E.cx+1)
+	fmt.Fprintf(ab, "\x1b[%d;%dH", (E.cy-E.rowoff)+1, (E.rx-E.coloff)+1)
 
 	ab.WriteString("\x1b[?25h")
 	_, err := ab.WriteTo(os.Stdout)
 	die("write to stdout", err)
 }
 
+func editorSetStatusMessage(format string, args ...any) {
+	E.statusmsg = fmt.Sprintf(format, args...)
+	E.statusmsgTime = time.Now()
+}
+
 /*** input ***/
 func editorMoveCursor(key rune) {
+	var row *erow
+	if E.cy < E.numrows {
+		row = &E.rows[E.cy]
+	}
 	switch key {
 	case ARROW_LEFT:
-		if E.cx > 0 {
+		if E.cx != 0 {
 			E.cx--
+		} else if E.cy > 0 { // move to the end of the previous line
+			E.cy--
+			E.cx = E.rows[E.cy].size
 		}
 	case ARROW_RIGHT:
-		if E.cx < E.screencols-1 {
+		if row != nil && E.cx < row.size {
 			E.cx++
+		} else if row != nil && E.cx == row.size { // go to the beginning of the next line
+			E.cy++
+			E.cx = 0
 		}
 	case ARROW_UP:
 		if E.cy > 0 {
 			E.cy--
 		}
 	case ARROW_DOWN:
-		if E.cy < E.screenrows-1 {
+		if E.cy < E.numrows {
 			E.cy++
 		}
+	}
+
+	if E.cy < E.numrows {
+		row = &E.rows[E.cy]
+	}
+	if row != nil && E.cx > row.size {
+		E.cx = row.size
 	}
 }
 
@@ -213,15 +317,23 @@ func editorReadKey() rune {
 
 func editorProcessKeypress() {
 	r := editorReadKey()
-
 	switch r {
 	case ARROW_UP, ARROW_DOWN, ARROW_LEFT, ARROW_RIGHT:
 		editorMoveCursor(r)
 	case HOME_KEY:
 		E.cx = 0
 	case END_KEY:
-		E.cx = E.screencols - 1
+		if E.cy < E.numrows {
+			E.cx = E.rows[E.cy].size
+		}
 	case PAGE_UP, PAGE_DOWN:
+		switch r {
+		case PAGE_UP:
+			E.cy = E.rowoff
+		case PAGE_DOWN:
+			E.cy = min(E.rowoff+E.screenrows-1, E.numrows)
+		}
+
 		times := E.screenrows
 		for times > 0 {
 			times--
@@ -232,36 +344,82 @@ func editorProcessKeypress() {
 			}
 		}
 	case CTRL_KEY('q'):
+		restore(E.state)
 		clearScreen()
 		os.Exit(0)
 	}
 }
 
+/*** row operations ***/
+func editorRowCxToRx(row *erow, cx int) int {
+	rx := 0
+	for j := range cx {
+		if j < row.size && row.chars[j] == '\t' {
+			rx += (KILO_TAB_STOP - 1) - (rx % KILO_TAB_STOP)
+		}
+		rx++
+	}
+	return rx
+}
+
+func editorUpdateRow(line string) string {
+	var tabSpaces = []rune(strings.Repeat(" ", KILO_TAB_STOP))
+	render := []rune{}
+	for _, r := range line {
+		if r == '\t' {
+			render = append(render, tabSpaces...)
+		} else {
+			render = append(render, r)
+		}
+	}
+	return string(render)
+}
+
+func editorAppendRow(line string) {
+	render := editorUpdateRow(line)
+	E.rows = append(E.rows, erow{lenr(line), lenr(render), line, render})
+	E.numrows++
+}
+
 /*** file i/o ***/
-func editorOpen() {
-	E.row = erow{"Hello, world!"}
-	E.numrows = 1
+func editorOpen(filename string) {
+	E.filename = filename
+	file, err := os.Open(filename)
+	die("open file", err)
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := scanner.Text()
+		linelen := len(line)
+		for linelen > 0 && (line[linelen-1] == '\n' || line[linelen-1] == '\r') {
+			linelen--
+		}
+		editorAppendRow(line[:linelen])
+	}
 }
 
 /*** init ***/
 func initEditor() {
-	E.cx, E.cy = 10, 10
-
 	var err error
 	E.screencols, E.screenrows, err = getSize()
 	if err != nil || E.screencols == 0 || E.screenrows == 0 {
 		E.screencols, E.screenrows, err = editorGetWindowSize()
 		die("ansi get windows size", err)
 	}
+	E.screenrows -= 2
 }
 
 func main() {
-	state, err := makeRaw()
+	var err error
+	E.state, err = makeRaw()
 	die("makeRaw", err)
-	defer func() { die("restore", restore(state)) }()
+	defer func() { restore(E.state) }()
 
 	initEditor()
-	editorOpen()
+	if len(os.Args) >= 2 {
+		editorOpen(os.Args[1])
+	}
+
+	editorSetStatusMessage("HELP: Ctrl-Q = quit")
 
 	for {
 		editorRefreshScreen()
@@ -276,8 +434,20 @@ func write(format string, args ...any) int {
 	return n
 }
 
+func lenr(s string) int {
+	return len([]rune(s))
+}
+
+func subr(s string, l int) string {
+	if l <= len(s) && l > 0 {
+		return string([]rune(s)[:l])
+	}
+	return s
+}
+
 func die(msg string, err error) {
 	if err != nil {
+		restore(E.state)
 		clearScreen()
 		fmt.Fprintf(os.Stderr, "Error: %s: %s\r\n", msg, err)
 		os.Exit(1)
